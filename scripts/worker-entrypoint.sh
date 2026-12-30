@@ -17,8 +17,11 @@ stop() {
 trap stop TERM INT
 
 while :; do
+  # The stop signal may arrive between workers, with no child to pass it to.
+  [ -n "$stopping" ] && exit 143
   $WORKER &
   child=$!
+  [ -n "$stopping" ] && kill -TERM "$child" 2>/dev/null
   wait "$child"
   code=$?
   # A signal interrupts `wait`; the worker is still closing.

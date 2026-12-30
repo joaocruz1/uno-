@@ -28,7 +28,7 @@ import { outputSizeSchema } from "@/lib/label-size";
 import type { ProductHeader } from "@/lib/product-header";
 import { logFailure } from "@/lib/safe-log";
 import { hasLiveConversionJob } from "@/server/queue/conversion-queue";
-import { getStorage, type StorageGateway } from "@/server/storage";
+import { getStorage, putNewObject, type StorageGateway } from "@/server/storage";
 
 import { assertTemplateEligible, type TemplateEligibility } from "./templates";
 
@@ -681,7 +681,7 @@ async function runAttempt(
   const outputKey = `organizations/${claim.organizationId}/conversion-outputs/${claim.id}/${claim.token}.pdf`;
   const output = Buffer.from(result.bytes);
   const uploadStartedMs = performance.now();
-  await dependencies.storage.putBytes(outputKey, output, "application/pdf", MAX_OUTPUT_BYTES);
+  await putNewObject(dependencies.storage, outputKey, output, "application/pdf", MAX_OUTPUT_BYTES);
   const uploadMs = Math.round(performance.now() - uploadStartedMs);
   const engineMs = Math.round(Object.values(result.timingsMs).reduce((total, value) => total + value, 0));
   try {

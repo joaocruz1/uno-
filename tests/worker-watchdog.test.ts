@@ -144,7 +144,7 @@ describe("failure log", () => {
 describe("image entry point", () => {
   const script = fileURLToPath(new URL("../scripts/worker-entrypoint.sh", import.meta.url));
 
-  async function run(body: string, options: { migrate?: string; signalAfterStart?: boolean } = {}) {
+  async function run(body: string, options: { migrate?: string; signalAfterStart?: boolean; restartDelay?: string } = {}) {
     const directory = await mkdtemp(join(tmpdir(), "uno-entrypoint-"));
     try {
       const worker = join(directory, "worker.sh");
@@ -153,7 +153,7 @@ describe("image entry point", () => {
       await writeFile(starts, "");
       await chmod(worker, 0o700);
       const child = spawn("sh", [script], {
-        env: { ...process.env, UNO_WORKER_COMMAND: worker, UNO_MIGRATE_COMMAND: options.migrate ?? "true", UNO_WORKER_RESTART_DELAY_SECONDS: "0" },
+        env: { ...process.env, UNO_WORKER_COMMAND: worker, UNO_MIGRATE_COMMAND: options.migrate ?? "true", UNO_WORKER_RESTART_DELAY_SECONDS: options.restartDelay ?? "0" },
         stdio: "ignore",
       });
       const exited = new Promise<number | null>((resolve) => child.once("exit", (code) => resolve(code)));
@@ -177,5 +177,9 @@ describe("image entry point", () => {
 
   it("passes the stop signal on, waits for the worker and does not restart it", async () => {
     expect(await run("trap 'sleep 0.3; exit 75' TERM\nwhile :; do sleep 0.05; done", { signalAfterStart: true })).toEqual({ code: 75, starts: 1 });
+  }, 20_000);
+
+  it("does not start another worker when the stop signal arrives between two of them", async () => {
+    expect(await run("exit 75", { signalAfterStart: true, restartDelay: "2" })).toEqual({ code: 143, starts: 1 });
   }, 20_000);
 });

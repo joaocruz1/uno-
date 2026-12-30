@@ -222,6 +222,8 @@ describe("object storage that stops answering", () => {
   it("gives up on a body that stops half way", async () => {
     await withStorage("half-body", async () => {
       await expect(getStorage().read("synthetic.pdf", 100)).rejects.toMatchObject({ code: "service_unavailable" });
+      const stream = await getStorage().openReadStream("synthetic.pdf");
+      await expect((async () => { for await (const chunk of stream) void chunk; })()).rejects.toMatchObject({ code: "service_unavailable" });
     });
   }, 20_000);
 });

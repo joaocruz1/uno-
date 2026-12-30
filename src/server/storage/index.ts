@@ -153,6 +153,36 @@ async function bodyToBuffer(body: unknown, maxBytes: number, signal: AbortSignal
   return Buffer.concat(chunks, length);
 }
 
+/** Ends a body that stops arriving. Time the consumer takes with a chunk does not count. */
+async function* untilSilent(body: AsyncIterable<Uint8Array>): AsyncGenerator<Uint8Array> {
+  const iterator = body[Symbol.asyncIterator]();
+  try {
+    for (;;) {
+      const next = await bounded("body", () => iterator.next());
+      if (next.done) return;
+      yield next.value;
+    }
+  } finally {
+    (body as { destroy?(): void }).destroy?.();
+  }
+}
+
+/**
+ * Writes under a key nobody else uses. A write that failed or timed out may still
+ * have been stored, and no row will ever point to it: remove it.
+ */
+export async function putNewObject(
+  storage: Pick<StorageGateway, "putBytes" | "delete">,
+  ...[key, bytes, contentType, maxBytes]: Parameters<StorageGateway["putBytes"]>
+): Promise<void> {
+  try {
+    await storage.putBytes(key, bytes, contentType, maxBytes);
+  } catch (error) {
+    await storage.delete(key).catch((cause) => logFailure("storage.orphan_kept", cause));
+    throw error;
+  }
+}
+
 /** Server-side work on a large object takes time even though no byte passes here. */
 const COPY_ALLOWANCE_BYTES = 60 * 1_024 * 1_024;
 
@@ -255,7 +285,7 @@ class S3StorageGateway implements StorageGateway {
     await bounded("delete", (abortSignal) => client().send(new DeleteObjectCommand({ Bucket: bucket(), Key: key }), { abortSignal }), { abortSignal: external });
   }
 
-  /** The deadline covers the answer; the caller's signal governs the body, which may be read slowly. */
+  /** The deadline covers the answer and then each wait for bytes; the reader may take its time between them. */
   async openReadStream(key: string, external?: AbortSignal): Promise<Readable> {
     return bounded("open", async (deadline) => {
       const abortSignal = external ? AbortSignal.any([deadline, external]) : deadline;
@@ -263,7 +293,7 @@ class S3StorageGateway implements StorageGateway {
       if (!output.Body || !(Symbol.asyncIterator in Object(output.Body))) {
         throw new AppError("service_unavailable", "Serviço temporariamente indisponível.", 503);
       }
-      return Readable.from(output.Body as AsyncIterable<Uint8Array>);
+      return Readable.from(untilSilent(output.Body as AsyncIterable<Uint8Array>));
     }, { abortSignal: external });
   }
 

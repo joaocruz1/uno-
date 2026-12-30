@@ -142,6 +142,18 @@ describe("a conversion attempt that never answers", () => {
     expect(await events(id, "conversion.completed")).toHaveLength(0);
   }, 20_000);
 
+  it("discards the object of an upload whose answer never came", async () => {
+    const id = await seedConversion();
+    const lost = harness();
+    lost.storage.putBytes = vi.fn(async (key: string, bytes: Buffer) => {
+      lost.objects.set(key, bytes);
+      throw new Error("synthetic_timeout");
+    });
+    await expect(processConversion(id, lost.dependencies)).rejects.toThrow("synthetic_timeout");
+    expect(lost.objects.size).toBe(0);
+    expect(await conversion(id)).toMatchObject({ status: "queued", outputObjectKey: null });
+  }, 20_000);
+
   it("fails for good on the last attempt and gives the quota back once", async () => {
     const id = await seedConversion({ attempts: 2 });
     const stuck = harness({ read: vi.fn(never) });
