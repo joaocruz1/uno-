@@ -163,6 +163,68 @@ describe("streaming API ingestion", () => {
     expect(storage.objects.get(parsed.files[0]!.objectKey)).toEqual(PDF_ONE);
   });
 
+  it("stores a full batch a few files at a time, one request per small file, keeping the order", async () => {
+    const current = await claim("full_batch");
+    const storage = new MemoryStorage();
+    let active = 0;
+    let peak = 0;
+    const put = storage.putBytes.bind(storage);
+    storage.putBytes = async (key, bytes) => {
+      active += 1;
+      peak = Math.max(peak, active);
+      // The first files take longer, so completion order differs from upload order.
+      await new Promise((resolve) => setTimeout(resolve, storage.objects.size < 6 ? 30 : 5));
+      await put(key, bytes);
+      active -= 1;
+    };
+    const begin = vi.spyOn(storage, "beginMultipartUpload");
+    const files = Array.from({ length: 50 }, (_, index) => ({
+      field: "files", name: `label-${index}.pdf`, bytes: Buffer.from(`%PDF-1.7\nsynthetic ${index}\n%%EOF`, "ascii"),
+    }));
+    const parsed = await parseApiMultipart(multipart(files), {
+      organizationId: ORG, apiRequestId: current.id, attempt: current.attempt,
+      expectedFileField: "files", maxFiles: 50, maxFileBytes: 1_024,
+    }, deps(storage));
+    expect(peak).toBeGreaterThan(1);
+    expect(peak).toBeLessThanOrEqual(6);
+    expect(begin).not.toHaveBeenCalled();
+    expect(parsed.files.map((file) => file.originalFileName)).toEqual(files.map((file) => file.name));
+    expect(parsed.files.map((file) => storage.objects.get(file.objectKey))).toEqual(files.map((file) => file.bytes));
+  });
+
+  it("removes every stored file when one file of the batch fails to be stored", async () => {
+    const current = await claim("batch_failure");
+    const storage = new MemoryStorage();
+    const put = storage.putBytes.bind(storage);
+    let calls = 0;
+    storage.putBytes = async (key, bytes) => {
+      calls += 1;
+      if (calls === 4) throw new Error("synthetic storage failure");
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      await put(key, bytes);
+    };
+    await expect(parseApiMultipart(multipart(Array.from({ length: 10 }, (_, index) => ({ field: "files", name: `${index}.pdf`, bytes: PDF_ONE }))), {
+      organizationId: ORG, apiRequestId: current.id, attempt: current.attempt,
+      expectedFileField: "files", maxFiles: 10, maxFileBytes: 1_024,
+    }, deps(storage))).rejects.toMatchObject({ code: "invalid_request" });
+    expect(storage.objects.size).toBe(0);
+    const rows = await database.select().from(apiRequestUploads).where(eq(apiRequestUploads.apiRequestId, current.id));
+    expect(rows.every((row) => row.status === "ABORTED")).toBe(true);
+  });
+
+  it("still streams a file larger than one part to a multipart upload", async () => {
+    const current = await claim("large_file");
+    const storage = new MemoryStorage();
+    const large = Buffer.concat([PDF_ONE, Buffer.alloc(17 * 1_024 * 1_024, 7)]);
+    const parts = vi.spyOn(storage, "uploadPart");
+    const parsed = await parseApiMultipart(multipart([{ name: "large.pdf", bytes: large }]), {
+      organizationId: ORG, apiRequestId: current.id, attempt: current.attempt,
+      expectedFileField: "file", maxFiles: 1, maxFileBytes: 32 * 1_024 * 1_024,
+    }, deps(storage));
+    expect(parts.mock.calls.map((call) => call[3].length)).toEqual([8 * 1_024 * 1_024, 8 * 1_024 * 1_024, large.length - 16 * 1_024 * 1_024]);
+    expect(storage.objects.get(parsed.files[0]!.objectKey)!.equals(large)).toBe(true);
+  });
+
   it("rejects extra files, MIME/magic errors, duplicate fields, and byte limits with cleanup", async () => {
     const cases = [
       multipart([{ name: "one.pdf", bytes: PDF_ONE }, { name: "two.pdf", bytes: PDF_TWO }]),

@@ -147,7 +147,11 @@ export function decodeCode(
     () => decodeAttempt(padded.luminance, padded.width, padded.height, barcodeFormat, "hybrid", false),
     () => decodeAttempt(padded.luminance, padded.width, padded.height, barcodeFormat, "global", false),
     ...(format === "QR_CODE"
-      ? [() => decodeAttempt(padded.luminance, padded.width, padded.height, barcodeFormat, "hybrid", true)]
+      ? [
+          () => decodeAttempt(padded.luminance, padded.width, padded.height, barcodeFormat, "hybrid", true),
+          // At about 3 px per module the 8 px blocks of the hybrid binarizer are wider than the modules.
+          () => decodeAttempt(padded.luminance, padded.width, padded.height, barcodeFormat, "global", true),
+        ]
       : []),
   ];
   for (const attempt of attempts) {

@@ -4,6 +4,7 @@ import {
   fanOutPendingWebhookEvents,
   recoverExpiredWebhookClaims,
 } from "@/server/webhooks";
+import { logFailure } from "@/lib/safe-log";
 
 export type RunningWebhookWorker = { close(): Promise<void>; wake(): void };
 
@@ -24,12 +25,13 @@ export function startWebhookWorker(): RunningWebhookWorker {
   let stopped = false;
   let wakeRequested = false;
 
-  const step = async (work: () => Promise<unknown>) => {
+  const step = async (name: string, work: () => Promise<unknown>) => {
     if (stopped) return;
     try {
       await work();
-    } catch {
+    } catch (error) {
       // Durable database state is retried on the next tick.
+      logFailure("webhook.maintenance_failed", error, { step: name });
     }
   };
 
@@ -39,10 +41,10 @@ export function startWebhookWorker(): RunningWebhookWorker {
     try {
       do {
         wakeRequested = false;
-        await step(() => fanOutPendingWebhookEvents());
-        await step(() => recoverExpiredWebhookClaims());
-        await step(() => cancelUnentitledWebhookDeliveries());
-        await step(() => deliverDueWebhooks());
+        await step("fan_out", () => fanOutPendingWebhookEvents());
+        await step("expired_claims", () => recoverExpiredWebhookClaims());
+        await step("entitlement", () => cancelUnentitledWebhookDeliveries());
+        await step("deliver", () => deliverDueWebhooks());
         // A wake that arrived while this cycle ran is served right away so no
         // delivery waits for the periodic tick.
       } while (wakeRequested && !stopped);

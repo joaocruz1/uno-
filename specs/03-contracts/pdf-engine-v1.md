@@ -151,3 +151,24 @@ production. It is off by default, the automated validation (geometry and code
 equivalence at 203/300 dpi) still runs on every conversion, and the
 template/size remains **not certified** until a release with the physical proof
 is published in `/admin/templates`. The flag should be removed once it is.
+
+# Amendment 2026-12-30 — small QR and text at the bottom edge
+
+Two Mercado Livre variations were refused although every code was legible:
+
+- **Delivery-partner layout**: the logistics QR is about half the usual size
+  and sits elsewhere inside the same area. The protected region is now the only
+  square image of at least 36 pt fully inside the template's QR area; with none
+  or more than one, the template area is kept. The QR reader makes one more
+  attempt on the same pixels (global threshold, isolated code).
+- **Last text line at the bottom edge**: a text box includes the font's descent
+  and may end up to 0.5 pt past the sheet. Coverage compares the part that is
+  on the sheet.
+
+Nothing else changes: every protected code is still decoded in the input and in
+the output at 203 and 300 dpi, and both texts must be identical. The partner's
+own barcode, when present, is covered by the pixel comparison and is not
+decoded.
+
+Labels without the "Despachar" date box remain `unsupported_template`: that is a
+different layout and needs its own evidence before it is accepted.

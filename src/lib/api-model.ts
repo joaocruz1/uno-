@@ -35,6 +35,7 @@ export const publicConversionSchema = z.object({
   template: z.string(),
   templateVersion: z.string(),
   engineVersion: z.string(),
+  originalFileName: z.string().nullable(),
   size: z.object({
     preset: z.enum(["100x150", "100x100", "a6", "custom"]),
     widthMm: z.number(),

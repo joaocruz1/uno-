@@ -57,6 +57,29 @@ describe("UNO PDF engine pipeline", () => {
     expect(logistics?.box.left).toBeCloseTo(37.1339 + 45, 1);
   });
 
+  it("protects the small QR of the delivery-partner layout where it really is", async () => {
+    // The template box also held a piece of the partner barcode, and the QR was read or not by rounding.
+    const input = await syntheticPdf({ fiscalSummary: true, smallPartnerQr: true });
+    const result = await convertPdf(input, { preset: "100x150" }, "mercado-livre@1.0.0");
+    expect(result.validation).toEqual({ contentPreserved: true, geometryValid: true, codesEquivalent: true });
+
+    const analysis = await new PdfAnalyzer().analyze(input);
+    const detection = await new TemplateDetector().detect(analysis, "mercado-livre@1.0.0");
+    const extraction = await new TemplateExtractor().extract(analysis, detection);
+    const qr = extraction.protectedCodes.find((code) => code.id === "logistics_qr");
+    expect(qr?.box.left).toBeCloseTo(207.2, 1);
+    expect(qr!.box.right - qr!.box.left).toBeCloseTo(45.4, 1);
+    expect(qr!.box.top - qr!.box.bottom).toBeCloseTo(45.4, 1);
+  });
+
+  it("accepts a last line whose text box ends a fraction of a point past the sheet", async () => {
+    const input = await syntheticPdf({ fiscalSummary: true, textAtBottomEdge: true });
+    const analysis = await new PdfAnalyzer().analyze(input);
+    expect(Math.min(...analysis.pages[0].textItems.map((item) => item.box.bottom))).toBeLessThan(-0.2);
+    const result = await convertPdf(input, { preset: "100x150" }, "mercado-livre@1.0.0");
+    expect(result.validation).toEqual({ contentPreserved: true, geometryValid: true, codesEquivalent: true });
+  });
+
   it("converts a synthetic digital pair with additional fiscal content and validates all protected codes", async () => {
     const input = await syntheticPdf({ additionalInformation: true });
     const progress: ProgressEvent[] = [];

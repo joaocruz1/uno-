@@ -178,3 +178,19 @@ invalid_request`), is part of the idempotency fingerprint and is rejected by
 `POST /api/v1/batches`. Rows that would push the logistics label below 80 %
 scale are not printed; a final row states how many items were left out. The
 stored `conversions.product_header` holds either shape; no migration.
+
+# Amendment 2026-12-30 — batch upload time
+
+`POST /api/v1/batches` stores small files with one storage request each and up
+to six at a time, so a full plan batch of labels is accepted in seconds. The
+limits, the order of the items, idempotency and the all-or-nothing admission do
+not change. Clients should still allow at least 60 s for a full batch, and
+retry with the same `Idempotency-Key` after a timeout.
+
+# Amendment 2026-12-30 — file name in the conversion resource
+
+`GET /api/v1/conversions/{id}` also returns `originalFileName` (string or
+`null`), the sanitized name of the uploaded file, as batch items already do. It
+lets two systems of one organization tell whose conversion a webhook is about.
+Clients should not put personal data in the file name. The addition is backward
+compatible.

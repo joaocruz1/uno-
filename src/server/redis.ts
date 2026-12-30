@@ -1,5 +1,8 @@
 import Redis from "ioredis";
 
+import { logFailure } from "@/lib/safe-log";
+import { sharedRedisOptions } from "@/server/redis-options";
+
 type Awaitable<T> = T | Promise<T>;
 
 type AuthSecondaryStorage = {
@@ -18,15 +21,10 @@ export function getRedis(): Redis {
   const url = process.env.REDIS_URL?.trim();
   if (!url) throw new Error("Redis is not configured");
 
-  redis = new Redis(url, {
-    lazyConnect: true,
-    enableReadyCheck: true,
-    maxRetriesPerRequest: 2,
-    connectTimeout: 10_000,
-  });
+  redis = new Redis(url, sharedRedisOptions());
   // IORedis otherwise treats a connection error without a listener as an
   // uncaught event. Callers still receive the rejected operation.
-  redis.on("error", () => undefined);
+  redis.on("error", (error) => logFailure("redis.shared.error", error));
   return redis;
 }
 

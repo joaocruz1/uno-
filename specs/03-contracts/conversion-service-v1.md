@@ -78,3 +78,60 @@ física registrada conforme `docs/printing-validation.md`. Desenvolvimento pode
 testar uma versão DRAFT somente com opção explícita local; não permitir essa
 opção em produção. Um erro `format_too_small` não gera resultado parcial nem
 cobrança. A sugestão de formato em teste não equivale a certificação de impressão.
+
+# Emenda 2026-12-30 — prazos, vigia e saúde da fila
+
+Motivo: entre 29 e 30/12 o worker ficou cerca de 14 h sem retirar conversões da
+fila, sem erro no log. A conexão principal do consumidor com o Redis pode ficar
+aberta e sem resposta; sem prazo de resposta, ele espera para sempre.
+
+## Prazos
+
+- Nenhuma chamada externa espera sem limite. Redis: prazo de silêncio da conexão
+  em todos os clientes e prazo por comando nos que não bloqueiam. PostgreSQL:
+  prazo por instrução, por transação ociosa e de silêncio da conexão. Object
+  storage: prazo por operação, incluída a leitura do corpo.
+- Cada tentativa de conversão tem um prazo total
+  (`UNO_CONVERSION_JOB_TIMEOUT_MS`, padrão 4 min). Ao vencer, a renovação da
+  lease para, a tentativa volta para a fila pelo mesmo caminho das falhas de
+  infraestrutura e a vaga do consumidor é liberada. O que a tentativa vencida
+  ainda produzir é barrado pelo token: não conclui, não confirma cota e remove
+  apenas o próprio objeto. O limite de tentativas e a reserva única não mudam.
+- O encerramento do worker também tem prazo; o que ficar pendente é recuperado
+  pela lease e pelo outbox no próximo início.
+
+## Recuperação de conversões na fila
+
+Uma conversão `queued` só ganha um job novo quando o anterior não existe mais na
+fila (perdido, concluído ou falho) e não há evento de fila aguardando
+publicação. Fila parada não acumula jobs repetidos. A busca começa pelas mais
+antigas.
+
+## Vigia
+
+Se houver conversão processável esperando há mais de `UNO_WORKER_STALL_MS`
+(padrão 6 min, nunca menor que o prazo da tentativa mais 1 min) e o consumidor
+não tiver iniciado nem terminado job algum nesse período, o worker registra o
+motivo (idades e contadores, sem identificadores) e termina com o código 75. O
+mesmo vale se o vigia não conseguir consultar o banco pelo dobro desse prazo. O
+ponto de entrada da imagem reinicia o worker nesse código; qualquer outro código
+encerra o contêiner.
+
+## Registro de falhas
+
+Falha de fila, manutenção, storage ou publicação é registrada em uma linha JSON
+com o nome do evento e a classe/código do erro. Mensagem de erro, URL,
+credencial, SQL, parâmetros, nome de arquivo e conteúdo não são registrados.
+Repetições do mesmo erro são agrupadas por minuto.
+
+## Saúde
+
+`GET /api/health` responde sempre 200 enquanto a aplicação estiver no ar (serve
+de liveness) e inclui `queue`: `status` (`ok`, `delayed`, `stalled`,
+`unknown`), `oldestQueuedSeconds` e `lastCompletedAt`. São valores agregados da
+instalação, sem organização, contagem ou identificador. `GET
+/api/health?check=queue` responde 503 quando a fila está `stalled` ou `unknown`,
+para monitor externo. A leitura é reaproveitada por 10 s.
+
+`delayed`: há conversão esperando há mais de 5 min, mas houve conclusão nesse
+período. `stalled`: esperando há mais de 5 min sem nenhuma conclusão.

@@ -1,3 +1,4 @@
+import { logFailure } from "@/lib/safe-log";
 import { reconcileStaleSubscriptions } from "@/server/billing";
 
 const INTERVAL_MS = 5 * 60_000;
@@ -10,7 +11,8 @@ export function startBillingWorker() {
     running = true;
     try {
       await reconcileStaleSubscriptions();
-    } catch {
+    } catch (error) {
+      logFailure("billing.reconcile_failed", error);
       // Stripe/DB retries are driven by the durable webhook ledger and this
       // periodic pass. Provider messages and configuration values stay private.
     } finally {

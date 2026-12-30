@@ -100,11 +100,20 @@ export class RenderedPdfValidator implements Validator {
         throw new EngineError("validation_failed");
       }
       // The summarized fiscal page is represented by the strip, not by embedded regions.
-      const uncoveredContent = layout.extraction.contentBoxes.some((content) =>
-        content.pageNumber !== layout.fiscalStrip?.pageNumber && !layout.regions.some((region) => region.pageNumber === content.pageNumber &&
-          content.box.left >= region.box.left - 0.2 && content.box.right <= region.box.right + 0.2 &&
-          content.box.bottom >= region.box.bottom - 0.2 && content.box.top <= region.box.top + 0.2),
-      );
+      const uncoveredContent = layout.extraction.contentBoxes.some((content) => {
+        if (content.pageNumber === layout.fiscalStrip?.pageNumber) return false;
+        const sourcePage = layout.extraction.analysis.pages.find((page) => page.pageNumber === content.pageNumber);
+        if (!sourcePage) return true;
+        // A text box includes the font's descent, so the last line of a full label can end a
+        // fraction of a point past the sheet. Only what is on the sheet can be covered.
+        const box = insidePage(content.box, sourcePage.width, sourcePage.height) ? {
+          left: Math.max(0, content.box.left), right: Math.min(sourcePage.width, content.box.right),
+          bottom: Math.max(0, content.box.bottom), top: Math.min(sourcePage.height, content.box.top),
+        } : content.box;
+        return !layout.regions.some((region) => region.pageNumber === content.pageNumber &&
+          box.left >= region.box.left - 0.2 && box.right <= region.box.right + 0.2 &&
+          box.bottom >= region.box.bottom - 0.2 && box.top <= region.box.top + 0.2);
+      });
       if (uncoveredContent) throw new EngineError("validation_failed");
 
       const sourceRenderer = await openPdfRenderer(layout.extraction.analysis.bytes);
