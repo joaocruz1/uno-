@@ -18,7 +18,7 @@ import { outputSizeSchema, sizeDimensions } from "@/lib/label-size";
 import type { Actor } from "@/server/auth/actor";
 import { assertUsageAvailable, effectivePlanFromSubscription, lockCurrentUsagePeriod, subscriptionEntitlementColumns } from "@/server/billing/entitlements";
 import { publishPendingConversionJobs } from "@/server/queue/outbox";
-import { getStorage, type StorageGateway } from "@/server/storage";
+import { getStorage, putNewObject, type StorageGateway } from "@/server/storage";
 import {
   findUploadIntentForOrganization,
   inspectValidatedUpload,
@@ -248,7 +248,7 @@ export async function createConversionFromUpload(
   const snapshotId = dependencies.randomId();
   const snapshotKey = `organizations/${actor.organizationId}/conversion-inputs/${snapshotId}.pdf`;
   if (read) {
-    await dependencies.storage.putBytes(snapshotKey, read.bytes, "application/pdf", read.contentLength);
+    await putNewObject(dependencies.storage, snapshotKey, read.bytes, "application/pdf", read.contentLength);
   } else {
     await dependencies.storage.copy(intent.objectKey, snapshotKey, "application/pdf");
   }

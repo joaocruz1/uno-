@@ -20,7 +20,7 @@ import type { Actor } from "@/server/auth/actor";
 import { assertUsageAvailable, effectivePlanFromSubscription, lockCurrentUsagePeriod, subscriptionEntitlementColumns } from "@/server/billing/entitlements";
 import { enforceRateLimit } from "@/server/rate-limit";
 import { publishPendingConversionJobs } from "@/server/queue/outbox";
-import { getStorage, type StorageGateway } from "@/server/storage";
+import { getStorage, putNewObject, type StorageGateway } from "@/server/storage";
 
 import { assertTemplateEligible, findTemplate, parseTemplateReference } from "./templates";
 
@@ -421,7 +421,7 @@ export async function reprocessConversion(
   const bytes = await readSourceBytes(source, dependencies.storage);
   const conversionId = dependencies.randomId();
   const snapshotKey = `organizations/${actor.organizationId}/conversion-inputs/${dependencies.randomId()}.pdf`;
-  await dependencies.storage.putBytes(snapshotKey, bytes, "application/pdf", source.sourceByteLength);
+  await putNewObject(dependencies.storage, snapshotKey, bytes, "application/pdf", source.sourceByteLength);
 
   const commitInput: CommitInput = {
     actor,

@@ -60,11 +60,33 @@ export function resolveProtectedCodes(
         Math.abs(image.top - image.bottom - expectedHeight) <= PROTECTED_CODE_SIZE_TOLERANCE_PT &&
         image.left >= -0.5 && image.right <= page.width + 0.5;
     });
-    if (candidates.length !== 1) return code;
-    const [image] = candidates;
+    const match = candidates.length === 1 ? candidates[0] : candidates.length === 0 ? smallerQrImage(code, page) : undefined;
+    if (!match) return code;
+    const image = match;
     return { ...code, box: { left: image.left, bottom: image.bottom, right: image.right, top: image.top } };
   });
 }
+
+/**
+ * Mercado Livre prints some shipments (delivery partner layout) with a QR of
+ * about half the usual size, elsewhere inside the same area. The template box
+ * then also holds pieces of other codes and the reader finds the QR or not
+ * depending on rounding. The only square image fully inside the box is the QR.
+ */
+function smallerQrImage(code: ProtectedCodeRegion, page: AnalyzedPage): PdfRect | undefined {
+  if (code.format !== "QR_CODE") return undefined;
+  const squares = page.imageBoxes.filter((image) => {
+    const width = image.right - image.left;
+    const height = image.top - image.bottom;
+    return width >= MIN_QR_SIDE_PT && Math.abs(width - height) <= width * 0.05 &&
+      image.left >= code.box.left - 1 && image.right <= code.box.right + 1 &&
+      image.bottom >= code.box.bottom - 1 && image.top <= code.box.top + 1;
+  });
+  return squares.length === 1 ? squares[0] : undefined;
+}
+
+/** 12.7 mm. Anything smaller inside the QR area is an icon, not the code. */
+const MIN_QR_SIDE_PT = 36;
 
 /** How far a code image may differ in size from the template box and still be the same code. */
 export const PROTECTED_CODE_SIZE_TOLERANCE_PT = 25;

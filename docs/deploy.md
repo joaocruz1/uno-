@@ -154,6 +154,38 @@ A chave é lida pelo servidor a cada pedido, então basta reiniciar o serviço
 depois de corrigir a variável; um novo build só é necessário se a CSP também
 mudou.
 
+## Troubleshooting: conversões paradas na fila
+
+1. Abra `GET /api/health`. `queue.status` `stalled` quer dizer: há conversão
+   esperando há mais de 5 min e nenhuma concluída nesse tempo.
+   `oldestQueuedSeconds` e `lastCompletedAt` dizem desde quando. Para um
+   monitor externo use `GET /api/health?check=queue` (503 quando parada). Não
+   use esse endereço como healthcheck do contêiner web: a fila parada
+   derrubaria o site junto.
+2. Procure no log do `uno-worker` a linha `{"event":"worker.stalled", ...}`. O
+   vigia a escreve e o worker sai com o código 75; `scripts/worker-entrypoint.sh`
+   o inicia de novo dentro do mesmo contêiner (`worker.restarting`), sem
+   depender da política de reinício do serviço. Qualquer outro código encerra o
+   contêiner, e aí vale a política do Easypanel/Docker.
+   - `connection: "ready"` com `brokerReadable: true`: o Redis responde a outras
+     conexões, mas a do consumidor estava muda.
+   - `brokerReadable: false`: o Redis não responde.
+   - `reason: "queue_state_unreadable"`: o banco não respondeu ao vigia.
+3. Outras falhas aparecem uma vez por minuto, só com classe e código do erro:
+   `redis.consumer.error`, `queue.consumer.error`, `outbox.publish_failed`,
+   `conversion.attempt_failed`, `storage.request_failed`,
+   `database.connection_lost`, `maintenance.failed`.
+
+| Variável | Padrão | O que limita |
+| --- | --- | --- |
+| `UNO_CONVERSION_JOB_TIMEOUT_MS` | 240000 | Uma tentativa de conversão inteira |
+| `UNO_WORKER_STALL_MS` | 360000 | Tempo sem consumir a fila até reiniciar (mínimo: tentativa + 1 min) |
+| `UNO_STORAGE_TIMEOUT_MS` | 30000 | Uma operação de storage (mais 1 s por MiB) |
+| `DATABASE_STATEMENT_TIMEOUT_MS` | 30000 | Uma instrução SQL; `0` desliga (as migrações desligam sozinhas) |
+
+`DATABASE_STATEMENT_TIMEOUT_MS` é enviado na abertura da conexão. Um pooler em
+modo transação (PgBouncer) pode recusar esse parâmetro; hoje o acesso é direto.
+
 ## Not verified
 
 Docker builds, Railway/Vercel deployment, real R2 policy and CORS, real Stripe

@@ -105,6 +105,32 @@ describe("PDF renderer and protected-code decoder", () => {
     }
   });
 
+  it("reads the small QR of the delivery-partner layout, whose modules are only a few antialiased pixels", () => {
+    // 45 pt in the label, 40 pt in the reduced output. This level/mask pair was missed by every
+    // earlier attempt: the hybrid binarizer works on blocks wider than the modules.
+    const payload = '{"id":"48300000001","t":"lm","p":"synthetic-hub-01"}';
+    const qr = QRCode.create(payload, { errorCorrectionLevel: "M", maskPattern: 5 });
+    const modules = qr.modules.size;
+    const side = (40.2 / POINTS_PER_INCH) * 300;
+    const origin = 20.4;
+    const width = Math.ceil(side) + 40;
+    const samples = 6;
+    const rgba = new Uint8ClampedArray(width * width * 4).fill(255);
+    for (let y = 0; y < width; y += 1) {
+      for (let x = 0; x < width; x += 1) {
+        let dark = 0;
+        for (let sample = 0; sample < samples * samples; sample += 1) {
+          const row = Math.floor(((y - origin + (Math.floor(sample / samples) + 0.5) / samples) * modules) / side);
+          const column = Math.floor(((x - origin + ((sample % samples) + 0.5) / samples) * modules) / side);
+          if (row >= 0 && column >= 0 && row < modules && column < modules && qr.modules.get(row, column)) dark += 1;
+        }
+        rgba.fill(Math.round(255 * (1 - dark / (samples * samples))), (y * width + x) * 4, (y * width + x) * 4 + 3);
+      }
+    }
+    const region = { x: 18, y: 18, width: Math.ceil(side) + 4, height: Math.ceil(side) + 4 };
+    expect(decodeCode({ width, height: width, rgba }, region, "QR_CODE")).toBe(payload);
+  });
+
   it.each([203, 300])("renders and decodes synthetic CODE 128 and QR fixtures at %i dpi", async (dpi) => {
     const fixture = await syntheticCodecPdf();
     const renderer = await openPdfRenderer(fixture.bytes);

@@ -27,6 +27,9 @@ export const SYNTHETIC_CODES = {
   danfeAccessKey: "35261000000000000000550010000001231000000000",
 } as const;
 
+/** Same length as the shipment JSON of the delivery-partner layout. */
+export const PARTNER_QR_PAYLOAD = '{"id":"48300000001","t":"lm","p":"synthetic-hub-01"}';
+
 export const FLUSH_QR_PAYLOAD = '{"id":"48300000001","t":"lm"}';
 
 export type SyntheticPdfOptions = {
@@ -45,6 +48,13 @@ export type SyntheticPdfOptions = {
   shiftedLogisticsBarcodePt?: number;
   /** Embeds the QR cropped flush to its modules (no quiet zone), as Mercado Livre does. */
   qrWithoutQuietZone?: boolean;
+  /**
+   * Delivery-partner layout of Mercado Livre: a QR of about half the size in
+   * the bottom right corner and a partner barcode where the usual QR begins.
+   */
+  smallPartnerQr?: boolean;
+  /** Last recipient line at the very bottom: its text box ends 0.4 pt past the sheet. */
+  textAtBottomEdge?: boolean;
 };
 
 function yFromTop(top: number, fontSize: number): number {
@@ -116,7 +126,15 @@ async function drawLogistics(document: PDFDocument, page: PDFPage, options: Synt
   drawText(page, "DESTINATARIO TESTE SINTETICO", 212, 8, regular);
   drawText(page, "RUA EXEMPLO, 100 - SEM DADOS REAIS", 263, 7, regular);
   drawText(page, "PEDIDO SINTETICO 0001", 315, 7, regular);
-  page.drawImage(images.qr, { x: 167.5276, y: 29.4803, width: 85.0394, height: 85.0394 });
+  if (options.smallPartnerQr) {
+    const partner = await document.embedPng(await QRCode.toBuffer(PARTNER_QR_PAYLOAD, { type: "png", scale: 8, margin: 0, errorCorrectionLevel: "M" }));
+    page.drawImage(await barcode(document, "SYNTH-PARTNER-01", 70), { x: 28.6, y: HEIGHT - 319.1, width: 212.6, height: 42.5 });
+    page.drawImage(partner, { x: 207.2, y: HEIGHT - 384.4, width: 45.4, height: 45.4 });
+    page.drawRectangle({ x: 207.2, y: HEIGHT - 407.7, width: 45.4, height: 15.5, color: rgb(0, 0, 0) });
+  } else {
+    page.drawImage(images.qr, { x: 167.5276, y: 29.4803, width: 85.0394, height: 85.0394 });
+  }
+  if (options.textAtBottomEdge) drawText(page, "COMPLEMENTO SINTETICO", 415.4, 8, regular, 20.1);
   if (options.ambiguous) {
     drawText(page, "CHAVE DE ACESSO", 8, 6, regular, 120);
     drawText(page, "REMETENTE TESTE", 132, 6, regular, 9);

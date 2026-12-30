@@ -1,3 +1,4 @@
+import { logFailure } from "@/lib/safe-log";
 import { readRetentionConfig, runRetentionCycle } from "@/server/retention";
 
 export type RunningRetentionWorker = { close(): Promise<void> };
@@ -17,7 +18,8 @@ export function startRetentionWorker(): RunningRetentionWorker {
     running = true;
     try {
       await runRetentionCycle(config);
-    } catch {
+    } catch (error) {
+      logFailure("retention.cycle_failed", error);
       // Durable `deleting` claims and expiry timestamps are retried on the next tick.
     } finally {
       running = false;

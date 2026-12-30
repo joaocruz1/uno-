@@ -147,6 +147,19 @@ describe("tenant isolation on read paths", () => {
 
   afterAll(() => pglite.close());
 
+  it("tells the owner which file a conversion came from, so a receiver can recognize its own events", async () => {
+    const id = randomUUID();
+    await database.insert(conversions).values({
+      id, organizationId: ORG, apiKeyId: KEY, templateId: TEMPLATE, templateVersion: "1.0.0", engineVersion: "0.1.0",
+      status: "queued", source: "api", outputPreset: "100x150", outputWidthMm: "100", outputHeightMm: "150",
+      originalFileName: "synthetic-system-order.pdf",
+      inputObjectKey: `organizations/${ORG}/conversion-inputs/${id}.pdf`, inputSha256: "d".repeat(64), sourceByteLength: 10,
+      createdAt: NOW, updatedAt: NOW,
+    });
+    await expect(readPublicConversion({ organizationId: ORG, apiKeyId: KEY, planId: "PRO" }, id, database))
+      .resolves.toMatchObject({ id, status: "queued", originalFileName: "synthetic-system-order.pdf" });
+  });
+
   it("answers another organization exactly like a missing record and never touches storage", async () => {
     const intruder = { organizationId: OTHER_ORG, apiKeyId: OTHER_KEY, planId: "PRO" as const };
     const notFound = { code: "not_found", status: 404 };

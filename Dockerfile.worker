@@ -6,7 +6,8 @@
 # bounded number of jobs and when idle. The memory watchdog reads /proc;
 # procps (`ps`) stays installed as its fallback.
 # Worker image: queue, engine subprocess, batches, webhooks, billing reconcile
-# and retention. On start it applies pending migrations, then runs the workers.
+# and retention. On start it applies pending migrations, then runs the workers;
+# the entry point restarts them when their watchdog finds the queue stopped.
 FROM node:24-bookworm-slim
 ENV PNPM_HOME=/pnpm PATH=/pnpm:$PATH NODE_ENV=production TESSDATA_PREFIX=/usr/share/tesseract-ocr/5/tessdata
 RUN corepack enable \
@@ -24,4 +25,4 @@ COPY src ./src
 RUN chown -R node:node /app
 USER node
 ENTRYPOINT ["tini", "--"]
-CMD ["sh", "-c", "node --import tsx scripts/migrate.ts && exec node --import tsx src/workers/index.ts"]
+CMD ["sh", "scripts/worker-entrypoint.sh"]

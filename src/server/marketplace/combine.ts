@@ -7,7 +7,7 @@ import { concatPdfs, stampTopLeftNumber } from "@/engine/marketplace/pdf";
 import { mapWithConcurrency } from "@/lib/concurrency";
 import { AppError } from "@/lib/errors";
 import { reconcileBatch } from "@/server/batches";
-import { getStorage, type StorageGateway } from "@/server/storage";
+import { getStorage, putNewObject, type StorageGateway } from "@/server/storage";
 
 const LEASE_MS = 5 * 60_000;
 /** Each order output is a single 10×15 label (tens of KB); a lote is read into memory to concat. */
@@ -184,7 +184,7 @@ export async function processMarketplaceCombine(batchId: string, dependencies: C
   try {
     const { usable, expiresAt } = await orderedSources(claim, dependencies);
     const combined = await buildCombinedPdf(claim, usable, dependencies);
-    await dependencies.storage.putBytes(outputKey, Buffer.from(combined), "application/pdf", combined.length);
+    await putNewObject(dependencies.storage, outputKey, Buffer.from(combined), "application/pdf", combined.length);
     try {
       const committed = await completeCombine(claim, outputKey, combined.length, expiresAt, dependencies);
       if (!committed) await dependencies.storage.delete(outputKey).catch(() => undefined);

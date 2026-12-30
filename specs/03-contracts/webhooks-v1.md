@@ -50,3 +50,21 @@ Tests: crypto/tampering/org AAD, exactbody/timestamp/ID, dedupe fanout,
 retry schedule, claim stale, downgrade/revocation, crossorg, SSRF/DNS rebinding,
 redirect/bodylimit/timeout. Entrega externa real exige endpoint público do
 operador; não enviar mensagens ou documentos de cliente durante testes.
+
+# Emenda 2026-12-30 — mais de um receptor na mesma organização
+
+Todo endpoint inscrito da organização recebe todos os eventos, inclusive os de
+conversões criadas por outro sistema da mesma organização. O receptor decide:
+
+- conversão que ele não criou: responder `2xx` (evento ignorado). A entrega
+  termina ali;
+- conversão que ele criou, mas cujo registro local ainda não está pronto:
+  responder `404` ou `5xx`. A reentrega (1 min, 5 min, 30 min, 2 h, 12 h) cobre
+  esse intervalo.
+
+Para distinguir os dois casos o receptor registra o `id` devolvido pela criação
+ou consulta a conversão: `GET /api/v1/conversions/{id}` devolve o
+`originalFileName` com que ela foi enviada, e cada sistema usa um nome próprio.
+Responder erro a evento alheio só gera reentregas inúteis. Webhook é aviso, não
+a única fonte: o integrador consulta `GET /api/v1/conversions/{id}` para as
+conversões que continuam pendentes do lado dele.

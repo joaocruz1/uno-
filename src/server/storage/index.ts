@@ -13,7 +13,10 @@ import {
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { Readable } from "node:stream";
 
+import { withDeadline } from "@/lib/deadline";
+import { positiveIntegerEnv } from "@/lib/env";
 import { AppError } from "@/lib/errors";
+import { logFailure } from "@/lib/safe-log";
 
 export const MAX_SIGNED_URL_SECONDS = 300;
 
@@ -84,6 +87,7 @@ function client(): S3Client {
     forcePathStyle: process.env.S3_FORCE_PATH_STYLE !== "false",
     requestChecksumCalculation: "WHEN_REQUIRED",
     responseChecksumValidation: "WHEN_REQUIRED",
+    requestHandler: { connectionTimeout: 5_000 },
   });
   return state.client;
 }
@@ -99,10 +103,32 @@ function storageError(error: unknown): AppError {
     return new AppError("upload_not_found", "Upload não encontrado.", 404);
   }
   if (error instanceof AppError) return error;
+  logFailure("storage.request_failed", error);
   return new AppError("service_unavailable", "Serviço temporariamente indisponível.", 503);
 }
 
-async function bodyToBuffer(body: unknown, maxBytes: number): Promise<Buffer> {
+/**
+ * Deadline of one storage operation, body included: a fixed allowance plus one
+ * second per MiB, so a large file is not cut while it is still flowing.
+ */
+function operationTimeoutMs(bytes = 0): number {
+  return positiveIntegerEnv("UNO_STORAGE_TIMEOUT_MS", 30_000) + Math.ceil(bytes / (1_024 * 1_024)) * 1_000;
+}
+
+/** Runs one storage operation under its deadline and maps every failure to a safe error. */
+async function bounded<T>(
+  operation: string,
+  work: (signal: AbortSignal) => Promise<T>,
+  options: { bytes?: number; abortSignal?: AbortSignal } = {},
+): Promise<T> {
+  try {
+    return await withDeadline(`storage.${operation}`, operationTimeoutMs(options.bytes), work, options.abortSignal);
+  } catch (error) {
+    throw storageError(error);
+  }
+}
+
+async function bodyToBuffer(body: unknown, maxBytes: number, signal: AbortSignal): Promise<Buffer> {
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) {
     throw new AppError("invalid_upload", "Upload inválido.", 400);
   }
@@ -111,14 +137,54 @@ async function bodyToBuffer(body: unknown, maxBytes: number): Promise<Buffer> {
   if (!body || !(Symbol.asyncIterator in Object(body))) {
     throw new AppError("service_unavailable", "Serviço temporariamente indisponível.", 503);
   }
-  for await (const rawChunk of body as AsyncIterable<Uint8Array | string>) {
-    const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
-    length += chunk.length;
-    if (length > maxBytes) throw new AppError("file_too_large", "O arquivo excede o limite permitido.", 413);
-    chunks.push(chunk);
+  // Aborting the request does not end a body that already started to arrive.
+  const abort = () => (body as { destroy?(error?: Error): void }).destroy?.(new Error("storage_body_aborted"));
+  signal.addEventListener("abort", abort, { once: true });
+  try {
+    for await (const rawChunk of body as AsyncIterable<Uint8Array | string>) {
+      const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
+      length += chunk.length;
+      if (length > maxBytes) throw new AppError("file_too_large", "O arquivo excede o limite permitido.", 413);
+      chunks.push(chunk);
+    }
+  } finally {
+    signal.removeEventListener("abort", abort);
   }
   return Buffer.concat(chunks, length);
 }
+
+/** Ends a body that stops arriving. Time the consumer takes with a chunk does not count. */
+async function* untilSilent(body: AsyncIterable<Uint8Array>): AsyncGenerator<Uint8Array> {
+  const iterator = body[Symbol.asyncIterator]();
+  try {
+    for (;;) {
+      const next = await bounded("body", () => iterator.next());
+      if (next.done) return;
+      yield next.value;
+    }
+  } finally {
+    (body as { destroy?(): void }).destroy?.();
+  }
+}
+
+/**
+ * Writes under a key nobody else uses. A write that failed or timed out may still
+ * have been stored, and no row will ever point to it: remove it.
+ */
+export async function putNewObject(
+  storage: Pick<StorageGateway, "putBytes" | "delete">,
+  ...[key, bytes, contentType, maxBytes]: Parameters<StorageGateway["putBytes"]>
+): Promise<void> {
+  try {
+    await storage.putBytes(key, bytes, contentType, maxBytes);
+  } catch (error) {
+    await storage.delete(key).catch((cause) => logFailure("storage.orphan_kept", cause));
+    throw error;
+  }
+}
+
+/** Server-side work on a large object takes time even though no byte passes here. */
+const COPY_ALLOWANCE_BYTES = 60 * 1_024 * 1_024;
 
 class S3StorageGateway implements StorageGateway {
   async signUpload(input: SignedUploadRequest): Promise<SignedUpload> {
@@ -158,58 +224,51 @@ class S3StorageGateway implements StorageGateway {
   }
 
   async head(key: string): Promise<StoredObjectHead> {
-    try {
-      const output = await client().send(new HeadObjectCommand({ Bucket: bucket(), Key: key }));
+    return bounded("head", async (abortSignal) => {
+      const output = await client().send(new HeadObjectCommand({ Bucket: bucket(), Key: key }), { abortSignal });
       if (output.ContentLength === undefined) throw new AppError("invalid_upload", "Upload inválido.", 400);
       return {
         contentLength: output.ContentLength,
         contentType: output.ContentType,
         checksumSha256: output.ChecksumSHA256,
       };
-    } catch (error) {
-      throw storageError(error);
-    }
+    });
   }
 
   async getRange(key: string, maxBytes: number): Promise<Buffer> {
     if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) throw new AppError("invalid_upload", "Upload inválido.", 400);
-    try {
+    return bounded("get_range", async (abortSignal) => {
       const output = await client().send(
         new GetObjectCommand({ Bucket: bucket(), Key: key, Range: `bytes=0-${maxBytes - 1}` }),
+        { abortSignal },
       );
-      return await bodyToBuffer(output.Body, maxBytes);
-    } catch (error) {
-      throw storageError(error);
-    }
+      return bodyToBuffer(output.Body, maxBytes, abortSignal);
+    }, { bytes: maxBytes });
   }
 
   async read(key: string, maxBytes: number): Promise<Buffer> {
-    try {
-      const output = await client().send(new GetObjectCommand({ Bucket: bucket(), Key: key }));
+    return bounded("read", async (abortSignal) => {
+      const output = await client().send(new GetObjectCommand({ Bucket: bucket(), Key: key }), { abortSignal });
       if (output.ContentLength !== undefined && output.ContentLength > maxBytes) {
+        (output.Body as { destroy?(): void } | undefined)?.destroy?.();
         throw new AppError("file_too_large", "O arquivo excede o limite permitido.", 413);
       }
-      return await bodyToBuffer(output.Body, maxBytes);
-    } catch (error) {
-      throw storageError(error);
-    }
+      return bodyToBuffer(output.Body, maxBytes, abortSignal);
+    }, { bytes: maxBytes });
   }
 
   async putBytes(key: string, bytes: Buffer, contentType: string, maxBytes: number): Promise<void> {
     if (bytes.length > maxBytes) throw new AppError("file_too_large", "O arquivo excede o limite permitido.", 413);
-    try {
-      await client().send(
-        new PutObjectCommand({ Bucket: bucket(), Key: key, Body: bytes, ContentLength: bytes.length, ContentType: contentType }),
-      );
-    } catch (error) {
-      throw storageError(error);
-    }
+    await bounded("put", (abortSignal) => client().send(
+      new PutObjectCommand({ Bucket: bucket(), Key: key, Body: bytes, ContentLength: bytes.length, ContentType: contentType }),
+      { abortSignal },
+    ), { bytes: bytes.length });
   }
 
   async copy(sourceKey: string, targetKey: string, contentType: string): Promise<void> {
-    try {
+    await bounded("copy", (abortSignal) => {
       const sourceBucket = bucket();
-      await client().send(
+      return client().send(
         new CopyObjectCommand({
           Bucket: sourceBucket,
           Key: targetKey,
@@ -217,71 +276,56 @@ class S3StorageGateway implements StorageGateway {
           MetadataDirective: "REPLACE",
           ContentType: contentType,
         }),
+        { abortSignal },
       );
-    } catch (error) {
-      throw storageError(error);
-    }
+    }, { bytes: COPY_ALLOWANCE_BYTES });
   }
 
-  async delete(key: string, abortSignal?: AbortSignal): Promise<void> {
-    try {
-      await client().send(new DeleteObjectCommand({ Bucket: bucket(), Key: key }), { abortSignal });
-    } catch (error) {
-      throw storageError(error);
-    }
+  async delete(key: string, external?: AbortSignal): Promise<void> {
+    await bounded("delete", (abortSignal) => client().send(new DeleteObjectCommand({ Bucket: bucket(), Key: key }), { abortSignal }), { abortSignal: external });
   }
 
-  async openReadStream(key: string, abortSignal?: AbortSignal): Promise<Readable> {
-    try {
+  /** The deadline covers the answer and then each wait for bytes; the reader may take its time between them. */
+  async openReadStream(key: string, external?: AbortSignal): Promise<Readable> {
+    return bounded("open", async (deadline) => {
+      const abortSignal = external ? AbortSignal.any([deadline, external]) : deadline;
       const output = await client().send(new GetObjectCommand({ Bucket: bucket(), Key: key }), { abortSignal });
       if (!output.Body || !(Symbol.asyncIterator in Object(output.Body))) {
         throw new AppError("service_unavailable", "Serviço temporariamente indisponível.", 503);
       }
-      return Readable.from(output.Body as AsyncIterable<Uint8Array>);
-    } catch (error) {
-      throw storageError(error);
-    }
+      return Readable.from(untilSilent(output.Body as AsyncIterable<Uint8Array>));
+    }, { abortSignal: external });
   }
 
-  async beginMultipartUpload(key: string, contentType: string, abortSignal?: AbortSignal): Promise<string> {
-    try {
+  async beginMultipartUpload(key: string, contentType: string, external?: AbortSignal): Promise<string> {
+    return bounded("multipart_begin", async (abortSignal) => {
       const output = await client().send(new CreateMultipartUploadCommand({ Bucket: bucket(), Key: key, ContentType: contentType }), { abortSignal });
       if (!output.UploadId) throw new AppError("service_unavailable", "Serviço temporariamente indisponível.", 503);
       return output.UploadId;
-    } catch (error) {
-      throw storageError(error);
-    }
+    }, { abortSignal: external });
   }
 
-  async uploadPart(key: string, uploadId: string, partNumber: number, bytes: Buffer, abortSignal?: AbortSignal): Promise<string> {
-    try {
+  async uploadPart(key: string, uploadId: string, partNumber: number, bytes: Buffer, external?: AbortSignal): Promise<string> {
+    return bounded("multipart_part", async (abortSignal) => {
       const output = await client().send(new UploadPartCommand({
         Bucket: bucket(), Key: key, UploadId: uploadId, PartNumber: partNumber, Body: bytes, ContentLength: bytes.length,
       }), { abortSignal });
       if (!output.ETag) throw new AppError("service_unavailable", "Serviço temporariamente indisponível.", 503);
       return output.ETag;
-    } catch (error) {
-      throw storageError(error);
-    }
+    }, { bytes: bytes.length, abortSignal: external });
   }
 
-  async completeMultipartUpload(key: string, uploadId: string, parts: Array<{ partNumber: number; etag: string }>, abortSignal?: AbortSignal): Promise<void> {
-    try {
-      await client().send(new CompleteMultipartUploadCommand({
-        Bucket: bucket(), Key: key, UploadId: uploadId,
-        MultipartUpload: { Parts: parts.map((part) => ({ PartNumber: part.partNumber, ETag: part.etag })) },
-      }), { abortSignal });
-    } catch (error) {
-      throw storageError(error);
-    }
+  async completeMultipartUpload(key: string, uploadId: string, parts: Array<{ partNumber: number; etag: string }>, external?: AbortSignal): Promise<void> {
+    await bounded("multipart_complete", (abortSignal) => client().send(new CompleteMultipartUploadCommand({
+      Bucket: bucket(), Key: key, UploadId: uploadId,
+      MultipartUpload: { Parts: parts.map((part) => ({ PartNumber: part.partNumber, ETag: part.etag })) },
+    }), { abortSignal }), { bytes: COPY_ALLOWANCE_BYTES, abortSignal: external });
   }
 
-  async abortMultipartUpload(key: string, uploadId: string, abortSignal?: AbortSignal): Promise<void> {
-    try {
-      await client().send(new AbortMultipartUploadCommand({ Bucket: bucket(), Key: key, UploadId: uploadId }), { abortSignal });
-    } catch (error) {
-      throw storageError(error);
-    }
+  async abortMultipartUpload(key: string, uploadId: string, external?: AbortSignal): Promise<void> {
+    await bounded("multipart_abort", (abortSignal) => client().send(
+      new AbortMultipartUploadCommand({ Bucket: bucket(), Key: key, UploadId: uploadId }), { abortSignal },
+    ), { abortSignal: external });
   }
 }
 

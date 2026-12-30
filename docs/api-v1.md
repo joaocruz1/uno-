@@ -91,6 +91,15 @@ Duas formas de saber:
   consulta conta no limite de requisições por minuto do plano, então não
   consulte mais rápido do que isso nem em paralelo para o mesmo `id`.
 
+Use os dois: webhook para o caso normal e, de tempos em tempos, uma consulta das
+conversões que seguem pendentes do seu lado, para o aviso que se perder.
+
+Dois sistemas na mesma organização recebem os eventos um do outro. Responda
+`200` ao evento de uma conversão que não é sua; `404` ou `5xx` faz a UNO
+reentregar e só serve para a conversão que é sua e ainda não foi gravada. Para
+saber de quem é, envie o arquivo com um nome próprio do sistema e compare com o
+`originalFileName` da consulta.
+
 ## Python
 
 ```python

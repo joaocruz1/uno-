@@ -22,15 +22,25 @@ import {
   type OutputSize,
   type ProgressEvent,
 } from "@/engine/types";
+import { withDeadline } from "@/lib/deadline";
+import { positiveIntegerEnv } from "@/lib/env";
 import { outputSizeSchema } from "@/lib/label-size";
 import type { ProductHeader } from "@/lib/product-header";
-import { getStorage, type StorageGateway } from "@/server/storage";
+import { logFailure } from "@/lib/safe-log";
+import { hasLiveConversionJob } from "@/server/queue/conversion-queue";
+import { getStorage, putNewObject, type StorageGateway } from "@/server/storage";
 
 import { assertTemplateEligible, type TemplateEligibility } from "./templates";
 
 const LEASE_MS = 60_000;
 const RENEW_MS = 20_000;
 const MAX_OUTPUT_BYTES = 150 * 1_024 * 1_024;
+const DEFAULT_ATTEMPT_TIMEOUT_MS = 4 * 60_000;
+
+/** Wall-clock limit of one attempt, from download to commit. */
+export function conversionAttemptTimeoutMs(): number {
+  return positiveIntegerEnv("UNO_CONVERSION_JOB_TIMEOUT_MS", DEFAULT_ATTEMPT_TIMEOUT_MS);
+}
 
 export type ClaimRow = {
   id: string;
@@ -95,6 +105,8 @@ export type ProcessorDependencies = {
   ): Promise<ConversionResult>;
   randomId(): string;
   now(): Date;
+  /** Wall-clock limit of one attempt; defaults to `conversionAttemptTimeoutMs()`. */
+  attemptTimeoutMs?: number;
 };
 
 function defaults(): ProcessorDependencies {
@@ -503,14 +515,40 @@ export async function recoverQueuedConversion(
   });
 }
 
-export async function recoverOrphanedQueuedConversions(dependencies: ProcessorDependencies = defaults()): Promise<number> {
-  const now = dependencies.now();
-  const bucket = Math.floor(now.getTime() / 60_000);
-  const rows = await dependencies.database.select({ id: conversions.id }).from(conversions)
-    .where(and(eq(conversions.status, "queued"), sql`${conversions.updatedAt} < now() - interval '30 seconds'`))
-    .limit(50);
+const ORPHAN_SCAN_LIMIT = 500;
+const ORPHAN_RECOVERY_LIMIT = 50;
+
+/**
+ * Gives a new job to queued conversions that lost theirs (Redis flushed, job
+ * settled without a claim). A conversion whose job is still waiting, or whose
+ * outbox event is still to be published, is left alone: with the consumer
+ * stopped, recovering it again every minute only piled duplicates on the queue.
+ */
+export async function recoverOrphanedQueuedConversions(
+  dependencies: ProcessorDependencies = defaults(),
+  hasLiveJob: (conversionId: string, outboxEventId: string) => Promise<boolean> = hasLiveConversionJob,
+): Promise<number> {
+  const result = await dependencies.database.execute<{ id: string; event_id: string | null }>(sql`
+    with waiting as (
+      select id, updated_at from conversions
+      where status = 'queued' and updated_at < now() - interval '30 seconds'
+      order by updated_at limit ${ORPHAN_SCAN_LIMIT}
+    ), latest as (
+      select distinct on (o.aggregate_id) o.aggregate_id, o.id, o.status
+      from outbox_events o join waiting w on w.id = o.aggregate_id
+      where o.type = 'conversion.queued'
+      order by o.aggregate_id, (o.status <> 'PUBLISHED') desc, o.published_at desc nulls last, o.created_at desc
+    )
+    select w.id, l.id as event_id
+    from waiting w left join latest l on l.aggregate_id = w.id
+    where l.id is null or l.status = 'PUBLISHED'
+    order by w.updated_at
+  `);
+  const bucket = Math.floor(dependencies.now().getTime() / 60_000);
   let recovered = 0;
-  for (const row of rows) {
+  for (const row of result.rows) {
+    if (recovered >= ORPHAN_RECOVERY_LIMIT) break;
+    if (row.event_id && await hasLiveJob(row.id, row.event_id)) continue;
     if (await recoverQueuedConversion(row.id, `orphan-${bucket}`, dependencies)) recovered += 1;
   }
   return recovered;
@@ -578,66 +616,91 @@ export async function processConversion(conversionId: string, dependencies: Proc
   const queueWaitMs = claim.queuedAt ? Math.max(0, dependencies.now().getTime() - claim.queuedAt.getTime()) : null;
   let claimLost = false;
   const renewal = setInterval(() => {
-    void renewLease(claim, dependencies).then((owned) => { if (!owned) claimLost = true; }, () => { claimLost = true; });
+    // A renewal that errors does not prove the claim is gone; the token decides.
+    void renewLease(claim, dependencies).then(
+      (owned) => { if (!owned) claimLost = true; },
+      (error) => logFailure("conversion.lease_renewal_failed", error),
+    );
   }, RENEW_MS);
   renewal.unref();
-  let attemptOutputKey: string | undefined;
   try {
-    assertProcessingClaimSupported(claim);
-    const downloadStartedMs = performance.now();
-    const input = await dependencies.storage.read(claim.inputObjectKey, claim.sourceByteLength);
-    const downloadMs = Math.round(performance.now() - downloadStartedMs);
-    if (input.length !== claim.sourceByteLength || createHash("sha256").update(input).digest("hex") !== claim.inputSha256) {
-      const disposition = await failOrRetry(claim, {
-        code: "input_integrity_failed",
-        message: "A integridade do arquivo de entrada não pôde ser confirmada.",
-        terminal: true,
-      }, dependencies);
-      if (disposition === "retry") throw new Error("retry_conversion");
-      return;
-    }
-    const convertStartedMs = performance.now();
-    let spawnMs: number | null = null;
-    const result = await dependencies.convert(
-      input,
-      outputSize(claim),
-      `${claim.templateKey}@${claim.templateVersion}`,
-      async (event) => {
-        spawnMs ??= Math.round(performance.now() - convertStartedMs);
-        if (claimLost) throw new Error("conversion_claim_lost");
-        await persistProgress(claim, event, dependencies);
-      },
-      claim.productHeader ? { product: claim.productHeader } : {},
+    await withDeadline(
+      "conversion.attempt",
+      dependencies.attemptTimeoutMs ?? conversionAttemptTimeoutMs(),
+      (signal) => runAttempt(claim, { startedAtMs, claimMs, queueWaitMs }, () => claimLost || signal.aborted, dependencies),
     );
-    const convertMs = Math.round(performance.now() - convertStartedMs);
-    assertEngineResultMatchesClaim(claim, result);
-    if (claimLost || !await stillOwnsClaim(claim, dependencies)) return;
-    attemptOutputKey = `organizations/${claim.organizationId}/conversion-outputs/${claim.id}/${claim.token}.pdf`;
-    const output = Buffer.from(result.bytes);
-    const uploadStartedMs = performance.now();
-    await dependencies.storage.putBytes(attemptOutputKey, output, "application/pdf", MAX_OUTPUT_BYTES);
-    const uploadMs = Math.round(performance.now() - uploadStartedMs);
-    const engineMs = Math.round(Object.values(result.timingsMs).reduce((total, value) => total + value, 0));
-    try {
-      const completed = await completeConversion(claim, result, attemptOutputKey, dependencies, {
-        startedAtMs, commitStartedMs: performance.now(), queueWaitMs, claimMs, downloadMs, spawnMs, engineMs, convertMs, uploadMs,
-      });
-      if (!completed) await dependencies.storage.delete(attemptOutputKey).catch(() => undefined);
-    } catch (error) {
-      try {
-        const disposition = await reconcileAttemptOutput(claim, attemptOutputKey, dependencies);
-        if (disposition === "orphan") await dependencies.storage.delete(attemptOutputKey).catch(() => undefined);
-      } catch {
-        // A failed reconciliation can hide a committed completion. Preserve the
-        // attempt object until a later collector can prove it is unreferenced.
-      }
-      throw error;
-    }
   } catch (error) {
+    // From here on the attempt no longer renews its lease. Whatever an abandoned
+    // operation still delivers is fenced by the claim token.
+    clearInterval(renewal);
+    claimLost = true;
     if (!await stillOwnsClaim(claim, dependencies)) return;
-    const disposition = await failOrRetry(claim, safeFailure(error), dependencies);
+    const failure = safeFailure(error);
+    if (!failure.terminal) logFailure("conversion.attempt_failed", error, { conversionId: claim.id, attempt: claim.attempts });
+    const disposition = await failOrRetry(claim, failure, dependencies);
     if (disposition === "retry") throw error;
   } finally {
     clearInterval(renewal);
   }
+}
+
+/** One attempt, from download to commit. Throws on any failure; the caller settles the claim. */
+async function runAttempt(
+  claim: ClaimRow,
+  measured: { startedAtMs: number; claimMs: number; queueWaitMs: number | null },
+  claimLost: () => boolean,
+  dependencies: ProcessorDependencies,
+): Promise<void> {
+  assertProcessingClaimSupported(claim);
+  const downloadStartedMs = performance.now();
+  const input = await dependencies.storage.read(claim.inputObjectKey, claim.sourceByteLength);
+  const downloadMs = Math.round(performance.now() - downloadStartedMs);
+  if (claimLost()) return;
+  if (input.length !== claim.sourceByteLength || createHash("sha256").update(input).digest("hex") !== claim.inputSha256) {
+    throw new ProcessingContractError(
+      "input_integrity_failed",
+      "A integridade do arquivo de entrada não pôde ser confirmada.",
+    );
+  }
+  const convertStartedMs = performance.now();
+  let spawnMs: number | null = null;
+  const result = await dependencies.convert(
+    input,
+    outputSize(claim),
+    `${claim.templateKey}@${claim.templateVersion}`,
+    async (event) => {
+      spawnMs ??= Math.round(performance.now() - convertStartedMs);
+      if (claimLost()) throw new Error("conversion_claim_lost");
+      await persistProgress(claim, event, dependencies);
+    },
+    claim.productHeader ? { product: claim.productHeader } : {},
+  );
+  const convertMs = Math.round(performance.now() - convertStartedMs);
+  assertEngineResultMatchesClaim(claim, result);
+  if (claimLost() || !await stillOwnsClaim(claim, dependencies)) return;
+  const outputKey = `organizations/${claim.organizationId}/conversion-outputs/${claim.id}/${claim.token}.pdf`;
+  const output = Buffer.from(result.bytes);
+  const uploadStartedMs = performance.now();
+  await putNewObject(dependencies.storage, outputKey, output, "application/pdf", MAX_OUTPUT_BYTES);
+  const uploadMs = Math.round(performance.now() - uploadStartedMs);
+  const engineMs = Math.round(Object.values(result.timingsMs).reduce((total, value) => total + value, 0));
+  try {
+    const completed = await completeConversion(claim, result, outputKey, dependencies, {
+      ...measured, commitStartedMs: performance.now(), downloadMs, spawnMs, engineMs, convertMs, uploadMs,
+    });
+    if (!completed) await discardOutput(outputKey, dependencies);
+  } catch (error) {
+    try {
+      const disposition = await reconcileAttemptOutput(claim, outputKey, dependencies);
+      if (disposition === "orphan") await discardOutput(outputKey, dependencies);
+    } catch {
+      // A failed reconciliation can hide a committed completion. Preserve the
+      // attempt object until a later collector can prove it is unreferenced.
+    }
+    throw error;
+  }
+}
+
+async function discardOutput(outputKey: string, dependencies: ProcessorDependencies): Promise<void> {
+  await dependencies.storage.delete(outputKey).catch((error) => logFailure("conversion.orphan_output_kept", error));
 }

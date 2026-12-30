@@ -1,6 +1,7 @@
 import { sql } from "drizzle-orm";
 
 import { getDb, type UnoDatabase } from "@/db";
+import { logFailure } from "@/lib/safe-log";
 
 import { enqueueConversion } from "./conversion-queue";
 
@@ -61,7 +62,8 @@ export async function publishPendingConversionJobs(
         where id = ${event.id} and status = 'PROCESSING'
       `);
       published += 1;
-    } catch {
+    } catch (error) {
+      logFailure("outbox.publish_failed", error);
       await dependencies.database.execute(sql`
         update outbox_events
         set status = 'FAILED', available_at = now() + interval '15 seconds',

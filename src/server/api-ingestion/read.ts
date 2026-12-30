@@ -33,6 +33,7 @@ export async function readPublicConversion(
     template: internal.template.split("@", 1)[0],
     templateVersion: scoped[0].templateVersion,
     engineVersion: internal.engineVersion,
+    originalFileName: internal.originalFileName,
     size: internal.size,
     createdAt: internal.createdAt,
     updatedAt: scoped[0].updatedAt.toISOString(),
